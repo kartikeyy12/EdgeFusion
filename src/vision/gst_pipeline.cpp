@@ -1,5 +1,6 @@
 #include "vision/gst_pipeline.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <string>
 
@@ -49,10 +50,24 @@ GstPipeline::GstPipeline(std::string_view pipeline_desc,
     g_object_set(G_OBJECT(appsink_raw_),
         "emit-signals", TRUE,
         "sync",         FALSE,
+        "async",        FALSE,
         "max-buffers",  static_cast<guint>(1),
         "drop",         TRUE,
         nullptr
     );
+
+    // Run on the system clock. On Linux that is CLOCK_MONOTONIC, the same
+    // clock as std::chrono::steady_clock, so frame times and IMU times can be
+    // compared directly.
+    GstClock* clock = gst_system_clock_obtain();
+    g_object_set(G_OBJECT(clock), "clock-type", GST_CLOCK_TYPE_MONOTONIC, nullptr);
+    gst_pipeline_use_clock(reinterpret_cast<::GstPipeline*>(pipeline_.get()), clock);
+    gst_object_unref(clock);
+
+    if (GstElement* source = gst_bin_get_by_name(GST_BIN(pipeline_.get()), "camera")) {
+        if (GST_IS_APP_SRC(source)) appsrc_raw_ = GST_APP_SRC(source);
+        gst_object_unref(source);
+    }
 
     // 4. Connect the "new-sample" signal to our static trampoline
     //    'this' is passed as user_data so we can get back to the C++ instance
@@ -74,16 +89,19 @@ bool GstPipeline::start() noexcept {
         return false;
     }
 
+    // Set before starting: a frame that arrives while this is false would be
+    // answered with end-of-stream.
+    running_.store(true, std::memory_order_release);
     GstStateChangeReturn ret =
         gst_element_set_state(pipeline_.get(), GST_STATE_PLAYING);
 
     if (ret == GST_STATE_CHANGE_FAILURE) {
+        running_.store(false, std::memory_order_release);
         std::fputs("[GstPipeline] Failed to reach PLAYING state.\n", stderr);
         drain_bus();
         return false;
     }
 
-    running_.store(true, std::memory_order_release);
     std::fputs("[GstPipeline] Pipeline started.\n", stdout);
     return true;
 }
@@ -99,6 +117,22 @@ void GstPipeline::stop() noexcept {
     drain_bus();
 
     std::fputs("[GstPipeline] Pipeline stopped.\n", stdout);
+}
+
+// ── push_frame() ──────────────────────────────────────────────────────────
+bool GstPipeline::push_frame(const cv::Mat& frame, std::int64_t capture_ns) noexcept {
+    if (!appsrc_raw_ || !is_running() || !frame.isContinuous()) return false;
+
+    // GStreamer times a frame relative to the moment the pipeline started.
+    const auto base_ns = static_cast<std::int64_t>(gst_element_get_base_time(pipeline_.get()));
+    if (base_ns == 0 || capture_ns < base_ns) return false;
+
+    const std::size_t size = frame.total() * frame.elemSize();
+    GstBuffer* buffer = gst_buffer_new_allocate(nullptr, size, nullptr);
+    if (!buffer) return false;
+    gst_buffer_fill(buffer, 0, frame.data, size);
+    GST_BUFFER_PTS(buffer) = static_cast<GstClockTime>(capture_ns - base_ns);
+    return gst_app_src_push_buffer(appsrc_raw_, buffer) == GST_FLOW_OK;   // takes ownership
 }
 
 // ── Static trampoline ─────────────────────────────────────────────────────
@@ -125,6 +159,7 @@ GstFlowReturn GstPipeline::on_new_sample(GstAppSink* sink) noexcept {
     // Map the buffer into CPU-readable memory (no copy for software decode)
     GstBuffer*     buf    = gst_sample_get_buffer(sample.get());
     GstVideoFrame  vframe{};
+    if (!GST_BUFFER_PTS_IS_VALID(buf)) return GST_FLOW_OK;   // no time, no use
     if (!gst_video_frame_map(&vframe, &vinfo, buf, GST_MAP_READ))
         return GST_FLOW_ERROR;
 
@@ -138,12 +173,14 @@ GstFlowReturn GstPipeline::on_new_sample(GstAppSink* sink) noexcept {
         static_cast<std::size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 0))
     );
 
-    // PTS = presentation timestamp from the hardware decoder clock
-    const std::int64_t pts_ns =
+    // The timestamp counts from the start of the pipeline. Adding the start
+    // time turns it into a steady_clock time.
+    const std::int64_t capture_ns =
+        static_cast<std::int64_t>(gst_element_get_base_time(pipeline_.get())) +
         static_cast<std::int64_t>(GST_BUFFER_PTS(buf));
 
     // Fire the callback — frame is only valid until gst_video_frame_unmap
-    frame_cb_(frame, pts_ns);
+    frame_cb_(frame, capture_ns);
 
     gst_video_frame_unmap(&vframe);
     return GST_FLOW_OK;

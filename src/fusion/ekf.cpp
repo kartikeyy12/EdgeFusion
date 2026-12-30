@@ -1,138 +1,197 @@
 #include "fusion/ekf.hpp"
-#include <cstring>
-#include <cstdio>
+
+#include <algorithm>
+#include <cmath>
 
 namespace fusion {
+namespace {
 
-EKF::EKF() {
-    x_.setZero();
-    x_(6) = 1.0;  // quaternion w=1 → identity rotation
+constexpr double kGravity = 9.81;
 
-    P_ = StateMat::Identity() * 0.1;
+// Where each item starts in the 15-number error vector.
+constexpr int kPos = 0, kVel = 3, kAtt = 6, kAccBias = 9, kGyroBias = 12;
 
-    Q_.setZero();
-    Q_.block<3,3>(0,0)  = Eigen::Matrix3d::Identity() * 1e-6;
-    Q_.block<3,3>(3,3)  = Eigen::Matrix3d::Identity() * 1e-4;
-    Q_.block<4,4>(6,6)  = Eigen::Matrix4d::Identity() * 1e-6;
-    Q_.block<3,3>(10,10)= Eigen::Matrix3d::Identity() * 1e-7;
-    Q_.block<2,2>(13,13)= Eigen::Matrix2d::Identity() * 1e-8;
-
-    H_.setZero();
-    H_.block<3,3>(0,0) = Eigen::Matrix3d::Identity();
-
-    R_ = Eigen::Matrix<double,kMeasDim,kMeasDim>::Identity() * 0.05;
+// skew(a) * b is the cross product of a and b.
+Eigen::Matrix3d skew(const Eigen::Vector3d& v) {
+    Eigen::Matrix3d S;
+    S <<    0, -v.z(),  v.y(),
+         v.z(),      0, -v.x(),
+        -v.y(),  v.x(),      0;
+    return S;
 }
 
-void EKF::predict(const float accel[3], const float gyro[3],
-                  std::int64_t timestamp_us) {
-
-    const Eigen::Vector4d q  = x_.segment<4>(6);
-    const Eigen::Matrix3d Rq = R_from_quat(q);
-
-    // State indices:
-    // 0-2: pos, 3-5: vel, 6-9: quat, 10-12: accel_bias, 13-14: gyro_bias(xy)
-    const Eigen::Vector3d a_body{
-        static_cast<double>(accel[0]) - x_(10),
-        static_cast<double>(accel[1]) - x_(11),
-        static_cast<double>(accel[2]) - x_(12)
-    };
-
-    const Eigen::Vector3d w_body{
-        static_cast<double>(gyro[0]) - x_(13),
-        static_cast<double>(gyro[1]) - x_(14),
-        static_cast<double>(gyro[2])           // z gyro bias not tracked
-    };
-
-    // Rotate to world frame and remove gravity
-    const Eigen::Vector3d a_world = Rq * a_body
-                                  - Eigen::Vector3d{0.0, 0.0, kG};
-
-    // Position and velocity integration
-    x_.segment<3>(0) += x_.segment<3>(3) * kDt
-                      + 0.5 * a_world * kDt * kDt;
-    x_.segment<3>(3) += a_world * kDt;
-
-    // Quaternion kinematics: q_dot = 0.5 * Omega(w) * q
-    const double wx=w_body(0), wy=w_body(1), wz=w_body(2);
-    Eigen::Matrix4d Omega;
-    Omega <<   0, -wx, -wy, -wz,
-              wx,   0,  wz, -wy,
-              wy, -wz,   0,  wx,
-              wz,  wy, -wx,   0;
-
-    x_.segment<4>(6) += 0.5 * Omega * x_.segment<4>(6) * kDt;
-    normalise_quat();
-
-    // Jacobian F
-    StateMat F = StateMat::Identity();
-    F.block<3,3>(0,3)  = Eigen::Matrix3d::Identity() * kDt;
-    F.block<3,3>(3,10) = -Rq * kDt;
-    P_ = F * P_ * F.transpose() + Q_;
-
-    store_snapshot(timestamp_us, accel, gyro);
+Eigen::Quaterniond small_rotation(const Eigen::Vector3d& angle) {
+    const double size = angle.norm();
+    if (size < 1e-12) return Eigen::Quaterniond::Identity();
+    return Eigen::Quaterniond(Eigen::AngleAxisd(size, angle / size));
 }
 
-void EKF::update_vision(const MeasVec& z_pos, std::int64_t timestamp_us) {
-    const int idx = find_snapshot(timestamp_us);
+double seconds(std::int64_t ns) { return static_cast<double>(ns) * 1e-9; }
 
-    auto apply_update = [&]() {
-        const MeasVec  y = z_pos - H_ * x_;
-        const auto     S = H_ * P_ * H_.transpose() + R_;
-        const KalmanK  K = P_ * H_.transpose() * S.inverse();
-        x_ += K * y;
-        const StateMat I_KH = StateMat::Identity() - K * H_;
-        P_ = I_KH * P_ * I_KH.transpose() + K * R_ * K.transpose();
-        normalise_quat();
+} // namespace
+
+Ekf::Ekf(const Settings& settings, const State& start)
+    : settings_{settings}, x_{start}, P_{Covariance::Zero()}
+{
+    const auto set = [&](int at, double sigma) {
+        P_.diagonal().segment<3>(at).setConstant(sigma * sigma);
     };
+    set(kPos,      settings.initial_position);
+    set(kVel,      settings.initial_velocity);
+    set(kAtt,      settings.initial_attitude);
+    set(kAccBias,  settings.initial_accel_bias);
+    set(kGyroBias, settings.initial_gyro_bias);
+}
 
-    if (idx >= 0) {
-        x_ = buf_[idx].x;
-        P_ = buf_[idx].P;
-        apply_update();
-        repropagate(idx);
-    } else {
-        apply_update();
+// Move the state forward by dt, using the average of two neighbouring samples.
+void Ekf::propagate(State& x, Covariance& P, const ImuSample& from,
+                    const ImuSample& to, double dt, const Settings& s) {
+    const Eigen::Vector3d accel = 0.5 * (from.accel + to.accel) - x.accel_bias;
+    const Eigen::Vector3d gyro  = 0.5 * (from.gyro  + to.gyro)  - x.gyro_bias;
+    const Eigen::Matrix3d R     = (x.attitude * small_rotation(0.5 * dt * gyro)).toRotationMatrix();
+    const Eigen::Vector3d accel_world = R * accel - Eigen::Vector3d{0.0, 0.0, kGravity};
+
+    x.position += x.velocity * dt + 0.5 * accel_world * dt * dt;
+    x.velocity += accel_world * dt;
+    x.attitude  = (x.attitude * small_rotation(gyro * dt)).normalized();
+
+    // F says how today's errors turn into tomorrow's. The attitude terms
+    // matter most: a small tilt error makes gravity leak into the horizontal
+    // acceleration, which is the main source of drift.
+    Covariance F = Covariance::Identity();
+    F.block<3, 3>(kPos, kVel)      =  Eigen::Matrix3d::Identity() * dt;
+    F.block<3, 3>(kVel, kAtt)      = -R * skew(accel) * dt;
+    F.block<3, 3>(kVel, kAccBias)  = -R * dt;
+    F.block<3, 3>(kAtt, kAtt)      =  small_rotation(-gyro * dt).toRotationMatrix();
+    F.block<3, 3>(kAtt, kGyroBias) = -Eigen::Matrix3d::Identity() * dt;
+
+    P = F * P * F.transpose();
+
+    const auto add = [&](int at, double sigma) {
+        P.diagonal().segment<3>(at).array() += sigma * sigma;
+    };
+    add(kVel,      s.accel_noise * dt);
+    add(kAtt,      s.gyro_noise * dt);
+    add(kAccBias,  s.accel_bias_walk * std::sqrt(dt));
+    add(kGyroBias, s.gyro_bias_walk * std::sqrt(dt));
+}
+
+void Ekf::apply_error(State& x, const ErrorState& e) {
+    x.position   += e.segment<3>(kPos);
+    x.velocity   += e.segment<3>(kVel);
+    x.attitude    = (x.attitude * small_rotation(e.segment<3>(kAtt))).normalized();
+    x.accel_bias += e.segment<3>(kAccBias);
+    x.gyro_bias  += e.segment<3>(kGyroBias);
+}
+
+void Ekf::push(const ImuSample& sample) {
+    history_[head_] = {sample, x_, P_};
+    head_ = (head_ + 1) % kHistory;
+    if (count_ < kHistory) ++count_;
+}
+
+void Ekf::predict(const ImuSample& sample) {
+    if (count_ > 0) {
+        const ImuSample& previous = entry(0).imu;
+        if (sample.time_ns <= previous.time_ns) return;
+        propagate(x_, P_, previous, sample,
+                  seconds(sample.time_ns - previous.time_ns), settings_);
+    }
+    push(sample);
+}
+
+// One Kalman correction. Returns false if no landmark fits the observation.
+bool Ekf::correct(State& x, Covariance& P, const Observation& seen) const {
+    using Jacobian = Eigen::Matrix<double, 3, 15>;
+
+    const Eigen::Matrix3d Rt = x.attitude.conjugate().toRotationMatrix();
+    double          best = settings_.outlier_limit;
+    bool            found = false;
+    Jacobian        H;
+    Eigen::Vector3d residual;
+    Eigen::Matrix3d S_inv;
+
+    for (const Eigen::Vector3d& landmark : settings_.landmarks) {
+        const Eigen::Vector3d expected = Rt * (landmark - x.position);
+        const Eigen::Vector3d r = seen.position - expected;
+
+        // How the expected measurement changes with position and attitude.
+        Jacobian h = Jacobian::Zero();
+        h.block<3, 3>(0, kPos) = -Rt;
+        h.block<3, 3>(0, kAtt) = skew(expected);
+
+        const Eigen::Matrix3d inverse = (h * P * h.transpose() + seen.noise).inverse();
+        const double distance = r.dot(inverse * r);
+        if (distance < best) {
+            best = distance;
+            found = true;
+            H = h;
+            residual = r;
+            S_inv = inverse;
+        }
+    }
+    if (!found) return false;
+
+    const Eigen::Matrix<double, 15, 3> K = P * H.transpose() * S_inv;
+    apply_error(x, K * residual);
+
+    // Joseph form: keeps P symmetric and positive despite rounding.
+    const Covariance A = Covariance::Identity() - K * H;
+    P = A * P * A.transpose() + K * seen.noise * K.transpose();
+    return true;
+}
+
+UpdateResult Ekf::update(const std::vector<Observation>& seen, std::int64_t time_ns) {
+    UpdateResult result;
+    replay_steps_ = 0;
+
+    // A picture up to one IMU period ahead is applied to the newest state.
+    const std::int64_t newest = count_ > 0 ? entry(0).imu.time_ns : INT64_MIN;
+    if (count_ == 0 || time_ns > newest + 5'000'000) {
+        result.bad_time = true;
+        return result;
+    }
+    time_ns = std::min(time_ns, newest);
+
+    // Find the last saved state at or before the picture.
+    int age = 0;
+    while (age < count_ && entry(age).imu.time_ns > time_ns) ++age;
+    if (age == count_ || entry(age).imu.time_ns < last_update_ns_) {
+        result.bad_time = true;
+        return result;
     }
 
-    std::printf(
-        "[EKF ] pos=(%.4f,%.4f,%.4f) vel=(%.4f,%.4f,%.4f) "
-        "q=(%.3f,%.3f,%.3f,%.3f)\n",
-        x_(0),x_(1),x_(2), x_(3),x_(4),x_(5),
-        x_(6),x_(7),x_(8),x_(9));
-}
+    State      x = entry(age).x;
+    Covariance P = entry(age).P;
+    const std::int64_t start_ns = entry(age).imu.time_ns;
 
-void EKF::store_snapshot(std::int64_t timestamp_us,
-                         const float accel[3], const float gyro[3]) {
-    Snapshot& s    = buf_[buf_head_];
-    s.x            = x_;
-    s.P            = P_;
-    s.timestamp_us = timestamp_us;
-    std::memcpy(s.accel, accel, sizeof(s.accel));
-    std::memcpy(s.gyro,  gyro,  sizeof(s.gyro));
-    buf_head_      = (buf_head_ + 1) & (kBufSize - 1);
-    if (buf_count_ < kBufSize) ++buf_count_;
-}
+    // Move from the saved state to the exact time of the picture.
+    if (time_ns > start_ns)
+        propagate(x, P, entry(age).imu, entry(age - 1).imu,
+                  seconds(time_ns - start_ns), settings_);
 
-int EKF::find_snapshot(std::int64_t timestamp_us) const {
-    int best           = -1;
-    std::int64_t best_diff = INT64_MAX;
-    for (int i = 0; i < buf_count_; ++i) {
-        const int idx   = (buf_head_ - 1 - i + kBufSize) & (kBufSize - 1);
-        const auto diff = std::abs(buf_[idx].timestamp_us - timestamp_us);
-        if (diff < best_diff) { best_diff = diff; best = idx; }
+    for (const Observation& one : seen)
+        correct(x, P, one) ? ++result.applied : ++result.outliers;
+    if (result.applied == 0) return result;
+    last_update_ns_ = time_ns;
+
+    // Replay the IMU samples received since, correcting the saved states too.
+    if (time_ns == start_ns) {
+        entry(age).x = x;
+        entry(age).P = P;
     }
-    return best;
-}
-
-void EKF::repropagate(int from_idx) {
-    int steps = 0;
-    int idx   = (from_idx + 1) & (kBufSize - 1);
-    while (idx != buf_head_ && steps < kBufSize) {
-        predict(buf_[idx].accel, buf_[idx].gyro,
-                buf_[idx].timestamp_us);
-        idx = (idx + 1) & (kBufSize - 1);
-        ++steps;
+    std::int64_t t = time_ns;
+    for (int i = age - 1; i >= 0; --i) {
+        propagate(x, P, entry(i + 1).imu, entry(i).imu,
+                  seconds(entry(i).imu.time_ns - t), settings_);
+        t = entry(i).imu.time_ns;
+        entry(i).x = x;
+        entry(i).P = P;
+        ++replay_steps_;
     }
+    x_ = x;
+    P_ = P;
+    return result;
 }
 
 } // namespace fusion

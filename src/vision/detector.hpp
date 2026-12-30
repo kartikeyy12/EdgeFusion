@@ -4,7 +4,6 @@
 #include <opencv2/imgproc.hpp>
 #include <string>
 #include <vector>
-#include <optional>
 
 namespace vision {
 
@@ -12,9 +11,8 @@ struct Detection {
     cv::Rect  box;
     int       class_id;
     float     confidence;
-    // Centre normalised to [-1, 1] — fed directly into EKF as measurement
-    float     cx_norm;
-    float     cy_norm;
+    // Centre and size in pixels, not rounded, for the position measurement
+    float     cx, cy, width, height;
 };
 
 class YoloDetector {
@@ -61,6 +59,7 @@ private:
         std::vector<int>       class_ids;
         std::vector<float>     confidences;
         std::vector<cv::Rect>  boxes;
+        std::vector<cv::Vec4f> exact;
 
         for (const auto& out : outs) {
             for (int i = 0; i < out.rows; ++i) {
@@ -81,6 +80,7 @@ private:
                 const int h  = static_cast<int>(data[3] * H);
 
                 boxes.push_back({cx - w/2, cy - h/2, w, h});
+                exact.push_back({data[0] * W, data[1] * H, data[2] * W, data[3] * H});
                 confidences.push_back(static_cast<float>(conf));
                 class_ids.push_back(class_pt.x);
             }
@@ -97,10 +97,10 @@ private:
             d.box        = boxes[idx];
             d.class_id   = class_ids[idx];
             d.confidence = confidences[idx];
-            d.cx_norm    = (static_cast<float>(d.box.x + d.box.width/2)
-                           / static_cast<float>(W)) * 2.f - 1.f;
-            d.cy_norm    = (static_cast<float>(d.box.y + d.box.height/2)
-                           / static_cast<float>(H)) * 2.f - 1.f;
+            d.cx     = exact[idx][0];
+            d.cy     = exact[idx][1];
+            d.width  = exact[idx][2];
+            d.height = exact[idx][3];
             result.push_back(d);
         }
         return result;

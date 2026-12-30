@@ -1,7 +1,6 @@
 #pragma once
+#include "messages.hpp"
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -9,12 +8,6 @@
 #include <vector>
 
 namespace telemetry {
-
-// High-resolution timestamp in nanoseconds
-inline std::int64_t now_ns() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 class LatencyTracker {
 public:
@@ -24,16 +17,10 @@ public:
         samples_.reserve(reserve);
     }
 
-    // Call at the send side with a token
-    [[nodiscard]] std::int64_t mark_send() noexcept {
-        return now_ns();
-    }
-
-    // Call at the receive side with the token from mark_send()
-    void mark_recv(std::int64_t send_ts) noexcept {
-        const std::int64_t latency = now_ns() - send_ts;
+    // Call at the receive side with the time stamped by the sender.
+    void record_since(std::int64_t sent_ns) {
         if (samples_.size() < samples_.capacity())
-            samples_.push_back(latency);
+            samples_.push_back(now_ns() - sent_ns);
     }
 
     // Print full report — call once at shutdown

@@ -1,85 +1,121 @@
+// ekf.hpp - error-state extended Kalman filter for IMU and camera.
+//
+// WHAT IT ESTIMATES
+//   position, velocity, attitude, accelerometer bias, gyroscope bias
+//
+//   The uncertainty has 15 numbers per row: 3 for each of the five items. The
+//   attitude itself is a quaternion (4 numbers), but its error is a small
+//   rotation about three axes, so 3 are enough. Tracking the error instead of
+//   the quaternion keeps the covariance matrix well behaved.
+//
+// LATE CAMERA MEASUREMENTS
+//   By the time YOLO has found the signs, the drone has moved on. So the filter
+//   keeps its last 256 states. A camera measurement is applied to the state at
+//   the moment the picture was taken, and the IMU samples received since then
+//   are replayed on top of it.
 #pragma once
 #include <Eigen/Dense>
+#include <Eigen/Geometry>
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace fusion {
 
-constexpr int kStateDim = 15;  // pos(3)+vel(3)+quat(4)+ab(3)+gb(3)
-constexpr int kMeasDim  = 3;
-constexpr int kBufSize  = 256;
-
-using StateVec = Eigen::Matrix<double, kStateDim, 1>;
-using StateMat = Eigen::Matrix<double, kStateDim, kStateDim>;
-using MeasVec  = Eigen::Matrix<double, kMeasDim,  1>;
-using MeasMat  = Eigen::Matrix<double, kMeasDim,  kStateDim>;
-using KalmanK  = Eigen::Matrix<double, kStateDim, kMeasDim>;
-
-struct Snapshot {
-    StateVec     x;
-    StateMat     P;
-    std::int64_t timestamp_us{0};
-    float        accel[3]{};
-    float        gyro[3]{};
+struct ImuSample {
+    std::int64_t    time_ns{0};
+    Eigen::Vector3d accel{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d gyro{Eigen::Vector3d::Zero()};
 };
 
-class EKF {
+struct State {
+    Eigen::Vector3d    position{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d    velocity{Eigen::Vector3d::Zero()};
+    Eigen::Quaterniond attitude{Eigen::Quaterniond::Identity()};   // body to world
+    Eigen::Vector3d    accel_bias{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d    gyro_bias{Eigen::Vector3d::Zero()};
+};
+
+using Covariance = Eigen::Matrix<double, 15, 15>;
+using ErrorState = Eigen::Matrix<double, 15, 1>;
+
+struct Settings {
+    std::vector<Eigen::Vector3d> landmarks;     // known positions, world frame
+
+    // A correct measurement exceeds this once in 1,000 times (chi-squared, 3
+    // degrees of freedom). Anything above it is thrown away as an outlier.
+    double outlier_limit{16.27};
+
+    // IMU noise. The first two are per sample, the walks per square root second.
+    double accel_noise{0.05};
+    double gyro_noise{0.005};
+    double accel_bias_walk{0.001};
+    double gyro_bias_walk{0.0001};
+
+    // How wrong the starting values may be (one sigma).
+    double initial_position{0.05};
+    double initial_velocity{0.05};
+    double initial_attitude{0.02};
+    double initial_accel_bias{0.10};
+    double initial_gyro_bias{0.01};
+};
+
+// A landmark's position seen from the drone (body frame, metres).
+struct Observation {
+    Eigen::Vector3d position;
+    Eigen::Matrix3d noise;
+};
+
+struct UpdateResult {
+    int  applied{0};
+    int  outliers{0};        // disagreed too much with every landmark
+    bool bad_time{false};    // older than the history, or out of order
+};
+
+class Ekf {
 public:
-    EKF();
+    Ekf(const Settings& settings, const State& start);
 
-    void predict(const float accel[3], const float gyro[3],
-                 std::int64_t timestamp_us);
+    // Advance to this IMU sample. The time step comes from the timestamps.
+    void predict(const ImuSample& sample);
 
-    void update_vision(const MeasVec& z_pos, std::int64_t timestamp_us);
+    // Correct with everything seen in the picture taken at time_ns. Each
+    // observation is matched to the landmark that fits it best.
+    UpdateResult update(const std::vector<Observation>& seen, std::int64_t time_ns);
 
-    const StateVec& state() const noexcept { return x_; }
+    const State&      state()      const noexcept { return x_; }
+    const Covariance& covariance() const noexcept { return P_; }
+    int               last_replay_steps() const noexcept { return replay_steps_; }
 
-    // Returns current orientation as quaternion [w,x,y,z]
-    Eigen::Vector4d quaternion() const noexcept {
-        return x_.segment<4>(6);
-    }
+    // The two halves of the filter, public so the tests can check them.
+    static void propagate(State& x, Covariance& P, const ImuSample& from,
+                          const ImuSample& to, double dt, const Settings& s);
+    static void apply_error(State& x, const ErrorState& error);
 
 private:
-    // Skew-symmetric matrix for cross product: a× 
-    static Eigen::Matrix3d skew(const Eigen::Vector3d& v) noexcept {
-        Eigen::Matrix3d S;
-        S <<     0, -v(2),  v(1),
-              v(2),     0, -v(0),
-             -v(1),  v(0),     0;
-        return S;
+    static constexpr int kHistory = 256;      // 1.28 s at 200 Hz
+
+    struct Entry {
+        ImuSample  imu;
+        State      x;
+        Covariance P;
+    };
+
+    Entry& entry(int age) noexcept {          // 0 = newest
+        return history_[(head_ - 1 - age + 2 * kHistory) % kHistory];
     }
+    void push(const ImuSample& sample);
+    bool correct(State& x, Covariance& P, const Observation& seen) const;
 
-    // Rotation matrix from quaternion [w,x,y,z]
-    static Eigen::Matrix3d R_from_quat(const Eigen::Vector4d& q) noexcept {
-        const double w=q(0), x=q(1), y=q(2), z=q(3);
-        Eigen::Matrix3d R;
-        R << 1-2*(y*y+z*z),   2*(x*y-w*z),   2*(x*z+w*y),
-               2*(x*y+w*z), 1-2*(x*x+z*z),   2*(y*z-w*x),
-               2*(x*z-w*y),   2*(y*z+w*x), 1-2*(x*x+y*y);
-        return R;
-    }
+    Settings   settings_;
+    State      x_;
+    Covariance P_;
 
-    void normalise_quat() noexcept {
-        x_.segment<4>(6).normalize();
-    }
-
-    void store_snapshot(std::int64_t timestamp_us,
-                        const float accel[3], const float gyro[3]);
-    int  find_snapshot(std::int64_t timestamp_us) const;
-    void repropagate(int from_idx);
-
-    StateVec x_;
-    StateMat P_;
-    StateMat Q_;
-    MeasMat  H_;
-    Eigen::Matrix<double, kMeasDim, kMeasDim> R_;
-
-    std::array<Snapshot, kBufSize> buf_;
-    int buf_head_{0};
-    int buf_count_{0};
-
-    static constexpr double kDt = 1.0 / 200.0;
-    static constexpr double kG  = 9.81;
+    std::array<Entry, kHistory> history_;
+    int          head_{0};
+    int          count_{0};
+    int          replay_steps_{0};
+    std::int64_t last_update_ns_{INT64_MIN};
 };
 
 } // namespace fusion

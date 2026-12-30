@@ -2,6 +2,7 @@
 
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
+#include <gst/app/gstappsrc.h>
 #include <gst/video/video.h>
 #include <opencv2/core/mat.hpp>
 
@@ -30,9 +31,9 @@ using UniqueGstSample  = std::unique_ptr<GstSample,  GstSampleDeleter>;
 
 // ── The callback your fusion engine will register ─────────────────────────
 // frame  → zero-copy view into GStreamer memory, valid ONLY inside callback
-// pts_ns → hardware timestamp in nanoseconds
+// capture_ns → when the frame was captured, on std::chrono::steady_clock
 using FrameCallback = std::function<void(const cv::Mat& frame,
-                                         std::int64_t   pts_ns)>;
+                                         std::int64_t   capture_ns)>;
 
 // ── GstPipeline — owns one full GStreamer decode pipeline ─────────────────
 class GstPipeline {
@@ -50,6 +51,10 @@ public:
     [[nodiscard]] bool start() noexcept;
     void               stop()  noexcept;
 
+    // Feed a frame into the pipeline's appsrc, if it has one named "camera".
+    // Used by the simulated camera; a real camera is its own source.
+    bool push_frame(const cv::Mat& frame, std::int64_t capture_ns) noexcept;
+
     [[nodiscard]] bool is_running() const noexcept {
         return running_.load(std::memory_order_acquire);
     }
@@ -65,6 +70,7 @@ private:
 
     UniqueGstElement  pipeline_;
     GstAppSink*       appsink_raw_{nullptr};
+    GstAppSrc*        appsrc_raw_{nullptr};     // owned by pipeline_, may be null
     FrameCallback     frame_cb_;
     std::atomic<bool> running_{false};
 };

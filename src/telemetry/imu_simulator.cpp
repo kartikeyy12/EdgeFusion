@@ -1,43 +1,29 @@
 #include "telemetry/imu_simulator.hpp"
-#include <chrono>
+#include "sim/trajectory.hpp"
 #include <cmath>
 
 namespace telemetry {
 
-ImuSimulator::ImuSimulator(unsigned seed) : rng_{seed} {}
+ImuSimulator::ImuSimulator(unsigned seed)
+    : rng_{seed}, accel_bias_{gauss(kAccelBiasTurnOn)}, gyro_bias_{gauss(kGyroBiasTurnOn)} {}
 
-// ── Core noise model ──────────────────────────────────────────────────────
-// true_val  → what a perfect sensor would read
-// bias      → current random walk state (mutated each call)
-// sigma_w   → white noise standard deviation
-// sigma_b   → bias walk standard deviation per sqrt(second)
-//
-// Output = true_val + bias + white_noise
-// Bias update: b_k = b_{k-1} + N(0, sigma_b² · dt)
-float ImuSimulator::apply_noise(float true_val, float& bias,
-                                float sigma_w,  float sigma_b) {
-    bias += gauss_(rng_) * sigma_b * std::sqrt(kDt);
-    return true_val + bias + gauss_(rng_) * sigma_w;
+Eigen::Vector3d ImuSimulator::gauss(double sigma) {
+    const double x = normal_(rng_), y = normal_(rng_), z = normal_(rng_);
+    return sigma * Eigen::Vector3d{x, y, z};
 }
 
-ImuPacket ImuSimulator::next_sample() {
-    // True values — simulating a drone hovering with slight gravity reading
-    constexpr float kTrueAccel[3] = {0.0f, 0.0f, 9.81f};
-    constexpr float kTrueGyro[3]  = {0.0f, 0.0f, 0.0f};
+ImuMsg ImuSimulator::sample(double t, std::int64_t time_ns) {
+    accel_bias_ += gauss(kAccelBiasWalk * std::sqrt(kPeriod));
+    gyro_bias_  += gauss(kGyroBiasWalk  * std::sqrt(kPeriod));
 
-    const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const Eigen::Vector3d accel = sim::accel_at(t) + accel_bias_ + gauss(kAccelNoise);
+    const Eigen::Vector3d gyro  = sim::gyro_at(t)  + gyro_bias_  + gauss(kGyroNoise);
 
-    ImuPacket pkt{};
-    pkt.timestamp_us = now_us;
-
-    for (int i = 0; i < 3; ++i) {
-        pkt.accel[i] = apply_noise(kTrueAccel[i], accel_bias_[i],
-                                   kSigmaW_a, kSigmaB_a);
-        pkt.gyro[i]  = apply_noise(kTrueGyro[i],  gyro_bias_[i],
-                                   kSigmaW_g, kSigmaB_g);
-    }
-    return pkt;
+    ImuMsg msg{};
+    msg.time_ns = time_ns;
+    Eigen::Map<Eigen::Vector3d>(msg.accel) = accel;
+    Eigen::Map<Eigen::Vector3d>(msg.gyro)  = gyro;
+    return msg;
 }
 
 } // namespace telemetry

@@ -14,10 +14,10 @@ using MessageCallback = std::function<void(std::string_view topic,
 
 class Subscriber {
 public:
-    explicit Subscriber(zmq::context_t& ctx, std::string_view endpoint) {
+    Subscriber(zmq::context_t& ctx, std::string_view endpoint, int queue) {
         socket_ = zmq::socket_t{ctx, zmq::socket_type::sub};
         socket_.set(zmq::sockopt::linger,  0);
-        socket_.set(zmq::sockopt::rcvhwm,  1);
+        socket_.set(zmq::sockopt::rcvhwm,  queue);
         socket_.connect(std::string{endpoint});
         socket_.set(zmq::sockopt::subscribe, "");
     }

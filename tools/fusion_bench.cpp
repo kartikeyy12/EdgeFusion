@@ -7,13 +7,15 @@
 //   delay ignored      camera results are treated as if they were current
 //   delay compensated  the filter goes back to when the picture was taken
 //
-// Runs on simulated time with camera noise as measured from YOLO, so the
-// result is the same on every computer.
+// Runs on simulated time, so the result is the same on every computer. The
+// camera errors imitate YOLO: the same size, the same bias, and similar in
+// neighbouring pictures (see vision/camera_model.hpp).
 #include "fusion/ekf.hpp"
 #include "sim/trajectory.hpp"
 #include "telemetry/imu_simulator.hpp"
 #include "vision/camera_model.hpp"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -49,6 +51,27 @@ struct Error {
     }
 };
 
+// An error that wanders: values close in time are alike, and after `memory`
+// seconds a new one counts as independent.
+class WanderingError {
+public:
+    WanderingError(double sigma, double memory) : sigma_{sigma}, memory_{memory} {}
+    double next(double dt, double gauss) {
+        const double keep = first_ ? 0.0 : std::exp(-2.0 * dt / memory_);
+        first_ = false;
+        value_ = keep * value_ + std::sqrt(1.0 - keep * keep) * sigma_ * gauss;
+        return value_;
+    }
+private:
+    double sigma_, memory_, value_{0};
+    bool   first_{true};
+};
+struct BoxError {
+    WanderingError x{vision::kCentreError, vision::kCentreMemory};
+    WanderingError y{vision::kCentreError, vision::kCentreMemory};
+    WanderingError height{vision::kHeightError, vision::kHeightMemory};
+};
+
 struct Waiting { std::int64_t taken, ready; std::vector<fusion::Observation> seen; };
 
 } // namespace
@@ -78,6 +101,7 @@ int main(int argc, char** argv) {
         std::normal_distribution<double> gauss;
         std::deque<Waiting> queue;
         double next_picture = 0.1;
+        std::vector<BoxError> errors(vision::kSigns.size());
 
         for (int i = 0; i <= static_cast<int>(kSeconds * 200); ++i) {
             const double       t  = i * 0.005;
@@ -91,15 +115,18 @@ int main(int argc, char** argv) {
                 const auto pose = sim::pose_at(next_picture);
                 Waiting w{std::llround(next_picture * 1e9), 0, {}};
                 w.ready = w.taken + std::llround(latency * 1e9);
-                for (const Vector3d& sign : vision::kSigns) {
+                for (std::size_t j = 0; j < vision::kSigns.size(); ++j) {
                     const Vector3d cam = vision::camera_to_body().transpose() *
-                        (pose.attitude.conjugate() * (sign - pose.position));
+                        (pose.attitude.conjugate() * (vision::kSigns[j] - pose.position));
                     const Eigen::Vector2d px = vision::project(cam);
-                    if (px.x() < 0 || px.x() > vision::kWidth || px.y() < 0 || px.y() > vision::kHeight) continue;
                     const double h  = vision::kFocal * vision::kSignHeight / cam.z();
-                    const double sc = vision::kCentreError * h + 0.5, sh = vision::kHeightError * h + 0.5;
-                    const double u = px.x() + sc * gauss(rng), v = px.y() + sc * gauss(rng);
-                    const auto   m = vision::measure(u, v, h + sh * gauss(rng));
+                    if (vision::touches_edge(px.x(), px.y(), h, h)) continue;
+                    const double dt = 1.0 / rate;
+                    const double u  = px.x() + h * errors[j].x.next(dt, gauss(rng));
+                    const double v  = px.y() + h * errors[j].y.next(dt, gauss(rng));
+                    const double box_height =
+                        h * (1.0 + vision::kHeightBias) * (1.0 + errors[j].height.next(dt, gauss(rng)));
+                    const auto m = vision::measure(u, v, box_height, dt);
                     w.seen.push_back({m.position, m.covariance});
                 }
                 queue.push_back(w);

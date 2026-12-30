@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
 
     // ---------------------------------------------------------------- fusion
     PositionError fused_error, imu_only_error;
-    long imu_received = 0, applied = 0, outliers = 0, bad_time = 0;
+    long imu_received = 0, applied = 0, outliers = 0, at_edge = 0, bad_time = 0;
     std::thread fusion_thread([&] {
         ipc::Subscriber vision{ctx, "ipc:///tmp/vision_feed", 1};
         ipc::Subscriber imu   {ctx, "ipc:///tmp/telemetry_feed", 1000};
@@ -209,6 +209,7 @@ int main(int argc, char** argv) {
         fusion::Ekf ekf{settings, start};
         fusion::Ekf imu_only{settings, start};          // the same, without a camera
 
+        std::int64_t previous_picture_ns = 0;
         ipc::poll_two(vision, imu, [&](std::string_view topic, std::span<const std::byte> data) {
             if (topic == "imu") {
                 const auto m = unpack<ImuMsg>(data);
@@ -232,13 +233,19 @@ int main(int argc, char** argv) {
                 if (!m) return;
                 box_latency.record_since(m->send_ns);
                 frame_latency.record_since(m->capture_ns);
+                const double interval = static_cast<double>(m->capture_ns - previous_picture_ns) * 1e-9;
                 std::vector<fusion::Observation> seen;
                 for (int i = 0; i < m->count; ++i) {
-                    const auto z = vision::measure(m->box[i][0], m->box[i][1], m->box[i][3]);
+                    if (vision::touches_edge(m->box[i][0], m->box[i][1], m->box[i][2], m->box[i][3])) {
+                        ++at_edge;
+                        continue;
+                    }
+                    const auto z = vision::measure(m->box[i][0], m->box[i][1], m->box[i][3], interval);
                     seen.push_back({z.position, z.covariance});
                 }
                 if (seen.empty()) return;       // nothing seen, nothing to correct
                 const auto result = ekf.update(seen, m->capture_ns);
+                if (result.applied > 0) previous_picture_ns = m->capture_ns;
                 applied  += result.applied;
                 outliers += result.outliers;
                 bad_time += result.bad_time;
@@ -262,8 +269,9 @@ int main(int argc, char** argv) {
     std::printf("  Camera frames   %ld drawn, %ld through YOLO, %.2f signs found per frame\n",
                 frames_drawn.load(), frames_processed.load(),
                 frames_processed ? static_cast<double>(signs_found) / static_cast<double>(frames_processed) : 0.0);
-    std::printf("  Detections      %ld used, %ld outliers, %ld pictures with an unusable time\n",
-                applied, outliers, bad_time);
+    std::printf("  Detections      %ld used, %ld cut off by the picture edge, %ld outliers\n",
+                applied, at_edge, outliers);
+    std::printf("                  %ld pictures with an unusable time\n", bad_time);
     std::printf("  Position error  %.3f m RMS, %.3f m worst   (IMU alone: %.1f m RMS)\n",
                 fused_error.rms(), fused_error.worst, imu_only_error.rms());
     return 0;

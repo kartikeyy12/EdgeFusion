@@ -47,4 +47,7 @@ if(BUILD_PIPELINE)
         src/vision/gst_pipeline.cpp)
     target_link_libraries(telemetry_pipeline PRIVATE
         fusion ${OpenCV_LIBS} PkgConfig::GST PkgConfig::ZMQ Threads::Threads)
+
+    add_executable(calibrate_yolo tools/calibrate_yolo.cpp src/sim/scene.cpp)
+    target_link_libraries(calibrate_yolo PRIVATE fusion ${OpenCV_LIBS})
 endif()

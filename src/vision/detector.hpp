@@ -97,8 +97,10 @@ private:
             d.box        = boxes[idx];
             d.class_id   = class_ids[idx];
             d.confidence = confidences[idx];
-            d.cx     = exact[idx][0];
-            d.cy     = exact[idx][1];
+            // YOLO counts from the edge of the first pixel, the camera model
+            // from its centre.
+            d.cx     = exact[idx][0] - 0.5f;
+            d.cy     = exact[idx][1] - 0.5f;
             d.width  = exact[idx][2];
             d.height = exact[idx][3];
             result.push_back(d);

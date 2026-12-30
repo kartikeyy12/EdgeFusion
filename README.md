@@ -8,31 +8,32 @@ The flight is simulated. The camera picture and the IMU readings are both genera
 
 ## Results
 
-**What delay compensation adds.** 100 simulated flights of 60 s, with camera results arriving 85 ms late, as measured on a Jetson Orin Nano:
+**What delay compensation adds.** 100 simulated flights of 60 s each:
 
-| Filter | Position error (RMS) | Worst | Attitude error |
-|---|---|---|---|
-| IMU only | 1,861 m | 10,638 m | 34.7° |
-| Camera, delay ignored | 0.733 m | 2.558 m | 5.6° |
-| **Camera, delay compensated** | **0.097 m** | **0.540 m** | **0.7°** |
+| Filter | Results 43 ms late, 30 Hz (laptop) | Results 85 ms late, 11 Hz (Jetson Orin Nano) |
+|---|---|---|
+| IMU only | 1,861 m | 1,861 m |
+| Camera, delay ignored | 0.198 m | 0.947 m |
+| **Camera, delay compensated** | **0.094 m** | **0.097 m** |
 
-`build/fusion_bench` reproduces this table. It uses simulated time and camera noise measured from YOLO, so it does not depend on the speed of the computer.
+These are RMS position errors. `build/fusion_bench` reproduces them. It runs on simulated time with camera errors that imitate YOLO's, so the result does not depend on the speed of the computer.
 
-**The live pipeline.** Two 60 s flights on a 2-core x86 virtual machine, where YOLO took about 0.3 s per frame:
+**The live pipeline.** Two 60 s flights with YOLO running, on a 2-core x86 virtual machine that managed about 5 pictures a second:
 
 | | Flight 1 | Flight 2 |
 |---|---|---|
-| Position error (RMS) | 0.141 m | 0.105 m |
-| Worst error | 0.379 m | 0.339 m |
-| Frames through YOLO | 218 | 209 |
+| Position error (RMS) | 0.141 m | 0.073 m |
+| Worst error | 0.553 m | 0.158 m |
 | Signs found per frame (2 visible) | 2.00 | 2.00 |
 
-**Latency on the Jetson Orin Nano.** Measured with the previous version, not yet repeated with this one:
+**Latency.** On a laptop (Ryzen 7 5800H, WSL2), YOLO on the CPU keeps up with the 30 Hz camera:
 
 | | Mean | p50 | p95 | p99 |
 |---|---|---|---|---|
-| IMU sample to filter | 277 µs | 206 µs | 639 µs | 1,802 µs |
-| Camera frame to filter, YOLO on the CPU | 85.4 ms | 83.7 ms | 98.0 ms | 112.4 ms |
+| IMU sample to filter | 291 µs | 172 µs | 1,055 µs | 1,898 µs |
+| Camera frame to filter, including YOLO | 42.8 ms | 41.1 ms | 63.5 ms | 73.9 ms |
+
+An earlier version ran on a Jetson Orin Nano: 277 µs mean for the IMU path and 85.4 ms for the camera path.
 
 ## How it works
 
@@ -54,9 +55,11 @@ The flight is simulated. The camera picture and the IMU readings are both genera
 
 **From a box to metres.** The landmarks are two stop signs of known size and place. The centre of a box gives the direction to the sign. Its height gives the distance, because a sign twice as far away looks half as tall. Two signs are needed: with one, turning the drone and moving it sideways around the sign look the same, and the heading drifts.
 
+**Knowing the detector's habits.** `calibrate_yolo` compares YOLO's boxes with the true outlines. The boxes are 4.8% too tall on average, which would place every sign about 30 cm too close, so the height is corrected. Errors are also alike in neighbouring pictures, so pictures in quick succession count for less. A sign cut off by the picture edge is not used, because its box has the wrong centre.
+
 **The filter.** It tracks the *error* of position, velocity, attitude and the two sensor biases, three numbers each, which makes 15. The attitude itself is a quaternion.
 
-**Late pictures.** By the time YOLO has finished, the drone has moved on. The filter keeps its last 256 states, goes back to the moment the picture was taken, corrects that state, and replays the IMU samples received since. This takes about 50 µs.
+**Late pictures.** By the time YOLO has finished, the drone has moved on. The filter keeps its last 256 states, goes back to the moment the picture was taken, corrects that state, and replays the IMU samples received since. This takes about 40 to 50 µs.
 
 **One clock.** Camera and IMU times both come from the system's monotonic clock. Without that, "the moment the picture was taken" means nothing to the filter.
 
@@ -98,10 +101,13 @@ To test only the filter, without GStreamer, OpenCV and ZeroMQ: `cmake -S . -B bu
 - outliers and measurements with an impossible time are refused
 - missing IMU samples do not distort time
 - the camera model recovers the position it was given
+- signs cut off by the picture edge are recognised
+- pictures in quick succession count for less
 
 ## Limits
 
 - The flight, the camera picture and the IMU noise are simulated. Drawn signs on a plain background are easier to detect than real ones.
+- The YOLO corrections were measured on these drawn signs. Real signs and another camera need their own calibration.
 - The filter needs to know where the landmarks are. It does not build a map.
 - After several seconds without a camera, the drift is large enough to confuse the two signs.
 - YOLO runs on the CPU and is by far the slowest step.
@@ -118,4 +124,5 @@ To test only the filter, without GStreamer, OpenCV and ZeroMQ: `cmake -S . -B bu
 | `src/ipc/` | ZeroMQ publisher and subscriber |
 | `src/main.cpp` | the three threads |
 | `tools/fusion_bench.cpp` | accuracy benchmark |
+| `tools/calibrate_yolo.cpp` | measures how YOLO's boxes differ from the truth |
 | `tests/` | filter tests |

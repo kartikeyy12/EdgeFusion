@@ -4,6 +4,7 @@
 #include "sim/trajectory.hpp"
 #include "telemetry/imu_simulator.hpp"
 #include "vision/camera_model.hpp"
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -151,10 +152,26 @@ static void test_camera_model_round_trip() {
         const Vector3d cam  = vision::camera_to_body().transpose() * body;
         const Eigen::Vector2d pixel = vision::project(cam);
         const double height = vision::kFocal * vision::kSignHeight / cam.z();
-        const auto m = vision::measure(pixel.x(), pixel.y(), height);
+        const auto m = vision::measure(
+            pixel.x(), pixel.y(), height * (1.0 + vision::kHeightBias), 1.0);
         CHECK((m.position - body).norm() < 1e-9);
         CHECK(m.covariance.llt().info() == Eigen::Success);
     }
+}
+
+static void test_cut_off_signs_are_recognised() {
+    CHECK(!vision::touches_edge(320, 240, 70, 70));
+    CHECK(vision::touches_edge(30, 240, 60, 70));
+    CHECK(vision::touches_edge(612, 240, 55, 70));
+    CHECK(vision::touches_edge(320, 450, 70, 60));
+}
+
+// Many pictures in quick succession must not count for more than a few apart.
+static void test_repeated_pictures_add_little() {
+    const Matrix3d apart = vision::measure(320, 240, 70, 1.0).covariance;
+    const Matrix3d quick = vision::measure(320, 240, 70, 1.0 / 30.0).covariance;
+    CHECK(std::abs(quick(0, 0) / apart(0, 0) - vision::kHeightMemory * 30.0) < 1e-6);
+    CHECK(std::abs(quick(1, 1) / apart(1, 1) - vision::kCentreMemory * 30.0) < 1e-6);
 }
 
 int main() {
@@ -164,6 +181,8 @@ int main() {
     test_bad_measurements_are_refused();
     test_missing_samples();
     test_camera_model_round_trip();
+    test_cut_off_signs_are_recognised();
+    test_repeated_pictures_add_little();
     std::puts(failures ? "fusion tests: FAILED" : "fusion tests: all passed");
     return failures ? 1 : 0;
 }

@@ -18,20 +18,24 @@ The flight is simulated. The camera picture and the IMU readings are both genera
 
 These are RMS position errors. `build/fusion_bench` reproduces them. It runs on simulated time with camera errors that imitate YOLO's, so the result does not depend on the speed of the computer.
 
-**The live pipeline.** Two 60 s flights with YOLO running, on a 2-core x86 virtual machine that managed about 5 pictures a second:
+**The live pipeline.** One 60 s flight on a laptop (Ryzen 7 5800H, WSL2), with YOLO running on the CPU:
 
-| | Flight 1 | Flight 2 |
-|---|---|---|
-| Position error (RMS) | 0.141 m | 0.073 m |
-| Worst error | 0.553 m | 0.158 m |
-| Signs found per frame (2 visible) | 2.00 | 2.00 |
+| | |
+|---|---|
+| Position error (RMS) | **0.053 m** |
+| Worst error | 0.136 m |
+| IMU alone, same flight | 2,189 m |
+| Camera frames through YOLO | 1,799 of 1,815 |
+| Signs found per frame (2 visible) | 2.00 |
 
-**Latency.** On a laptop (Ryzen 7 5800H, WSL2), YOLO on the CPU keeps up with the 30 Hz camera:
+A 2-core virtual machine, which managed only about 5 pictures a second, reached 0.141 m and 0.073 m in two flights.
+
+**Latency** in the same laptop flight:
 
 | | Mean | p50 | p95 | p99 |
 |---|---|---|---|---|
-| IMU sample to filter | 291 µs | 172 µs | 1,055 µs | 1,898 µs |
-| Camera frame to filter, including YOLO | 42.8 ms | 41.1 ms | 63.5 ms | 73.9 ms |
+| IMU sample to filter | 286 µs | 162 µs | 1,034 µs | 1,815 µs |
+| Camera frame to filter, including YOLO | 38.7 ms | 32.0 ms | 65.4 ms | 79.0 ms |
 
 An earlier version ran on a Jetson Orin Nano: 277 µs mean for the IMU path and 85.4 ms for the camera path.
 
